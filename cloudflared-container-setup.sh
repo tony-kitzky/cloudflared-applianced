@@ -1106,7 +1106,7 @@ main() {
   info "Configuring the 'prod' cloudflared container (user: ${CF_USER})"
   ensure_user "${CF_USER}"
 
-  read -r -p "Enter prod cloudflared image tag (e.g. YYYY.MM.DD or 'latest') [latest]: " CF_TAG
+  read -r -p "Enter prod cloudflared image tag (e.g. YYYY.MM.DD or [latest]): " CF_TAG
   CF_TAG="${CF_TAG:-latest}"
 
   echo
