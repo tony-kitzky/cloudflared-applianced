@@ -54,6 +54,8 @@
 #  8) Remove the single merged /usr/local/sbin/cloudflared-container
 #     management command (also cleans up legacy per-instance
 #     -prod/-dev named commands left by older setup script versions)
+#  8b) Remove /etc/sudoers.d/cloudflared-container-securepath (sudo
+#     secure_path drop-in added by the setup script)
 #  9) Remove subuid/subgid ranges this setup allocated (only the range the
 #     setup script adds: 100000-165535), IF each instance's user account is
 #     not being kept for other purposes. If prod and dev share the same
@@ -482,6 +484,20 @@ remove_cloudflared_aliases() {
 }
 
 #------------------------------------------------------------------------------
+# 8b) Remove the sudo secure_path drop-in written by the setup script
+#------------------------------------------------------------------------------
+remove_sudo_secure_path() {
+  local dropin="/etc/sudoers.d/cloudflared-container-securepath"
+
+  if [[ -f "$dropin" ]]; then
+    info "Removing sudo secure_path drop-in: $dropin"
+    rm -f "$dropin"
+  else
+    info "sudo secure_path drop-in not found: $dropin (may already be removed)"
+  fi
+}
+
+#------------------------------------------------------------------------------
 # 8) Remove the single merged /usr/local/sbin/cloudflared-container
 #    management command installed by cloudflared-container-setup.sh
 #    (also removes older-style per-instance -prod/-dev named commands
@@ -666,6 +682,9 @@ main() {
   # 8. Remove the single merged cloudflared-container management command
   remove_management_command
 
+  # 8b. Remove the sudo secure_path drop-in
+  remove_sudo_secure_path
+
   # 9/10. subuid/subgid + optional user removal
   echo
   read -r -p "Remove user account '${CF_USER}' and home directory? [y/N]: " REMOVE_USER
@@ -707,6 +726,7 @@ main() {
   [[ "$REMOVE_JOURNAL" == "y" ]] && echo "  - Persistent journaling configuration removed"
   echo "  - /etc/profile.d/cloudflared-aliases.sh removed"
   echo "  - /usr/local/sbin/cloudflared-container management command removed"
+  echo "  - /etc/sudoers.d/cloudflared-container-securepath removed"
   if [[ "$REMOVE_USER" == "y" ]]; then
     echo "  - subuid/subgid range removed and prod user account '${CF_USER}' deleted"
   fi

@@ -13,10 +13,11 @@
 #     instance always runs as "<base>-prod" (created if missing):
 #      a) cloudflared image tag
 #      b) cloudflared tunnel token (dashboard-generated)
-#     OPTIONAL: prompt to also install a second "dev" instance, which
-#     always runs as "<base>-dev" (a distinct account from prod).
-#
-#  3) Prompt once (shared by both prod and dev) for the network interface
+#  3) OPTIONAL: prompt to also install a second "dev" instance, which
+#     always runs as "<base>-dev" (a distinct account from prod):
+#      a) cloudflared image tag
+#      b) cloudflared tunnel token
+# 3b) Prompt once (shared by both prod and dev) for the network interface
 #     the container should use (passed to pasta as "-i <iface>" so pasta
 #     copies that interface's address/routes into the container
 #     namespace -- see create_quadlet_rootless). Only prompted when the
@@ -40,6 +41,10 @@
 #     instance at startup, and again from its "switch" menu item.
 # 11) Write /etc/profile.d/cloudflare-alias.sh (aliases for both instances,
 #     if dev was installed)
+# 12) Write /etc/sudoers.d/cloudflared-container-securepath so that
+#     "sudo cloudflared-container" works: sudo ignores the caller's PATH
+#     and uses its own secure_path, which on RHEL does not include
+#     /usr/local/sbin. Validated with visudo -cf before it is installed.
 #
 # Notes:
 #  - Token is stored on disk in a drop-in file (0600). Protect the user account.
@@ -267,9 +272,6 @@ net.ipv6.ping_group_range = 0 65532
 # QUIC UDP socket buffer ceilings (helps avoid quic-go UDP buffer warnings).
 net.core.rmem_max = 12000000
 net.core.wmem_max = 12000000
-
-# Allow asymetric "loose" return-path on eth1 (required in Azure).
-net.ipv4.conf.eth1.rp_filter = 2
 EOF
 
   sysctl --system >/dev/null
@@ -967,6 +969,63 @@ EOF
   user_systemctl "$u" status "${unit_base}.service" -l --no-pager || true
 }
 
+# Make "sudo cloudflared-container" resolvable. sudo does not use the
+# caller's PATH; it replaces it with the "secure_path" value from sudoers,
+# and on RHEL that value is /sbin:/bin:/usr/sbin:/usr/bin (no
+# /usr/local/sbin). The profile.d PATH export below therefore does NOT help
+# sudo. This writes a drop-in that sets secure_path to the host's current
+# value with /usr/local/sbin and /usr/local/bin added. The drop-in is
+# syntax-checked with visudo -cf before being moved into place, so a bad
+# file can never break sudo. Idempotent: skipped if sudo already resolves
+# /usr/local/sbin.
+write_sudo_secure_path() {
+  local dropin="/etc/sudoers.d/cloudflared-container-securepath"
+  local tmp current new_path
+
+  command -v visudo >/dev/null 2>&1 || { warn "visudo not found; skipping sudo secure_path drop-in. Run the command by full path: sudo /usr/local/sbin/cloudflared-container"; return 0; }
+
+  # Effective secure_path: read it from the sudoers files directly (sudo -V
+  # output is not stable across versions). Later definitions win, so take
+  # the last match across /etc/sudoers then /etc/sudoers.d/*, ignoring any
+  # file this script wrote on a previous run. Empty if unset (sudo then
+  # keeps the caller's PATH and nothing needs fixing).
+  current="$(
+    { cat /etc/sudoers; find /etc/sudoers.d -maxdepth 1 -type f ! -name '.*' ! -name '*~' ! -name 'cloudflared-container-securepath' -print0 2>/dev/null | sort -z | xargs -0 -r cat; } 2>/dev/null \
+      | sed -n -E 's/^[[:space:]]*Defaults[^#=]*[[:space:]]secure_path[[:space:]]*=[[:space:]]*"?([^"#]*)"?.*/\1/p' \
+      | tail -n1 | tr -d '[:space:]'
+  )"
+
+  if [[ -z "$current" ]]; then
+    info "sudo secure_path is not set; no sudoers drop-in needed"
+    return 0
+  fi
+
+  if [[ ":${current}:" == *":/usr/local/sbin:"* ]]; then
+    info "sudo secure_path already includes /usr/local/sbin; no sudoers drop-in needed"
+    return 0
+  fi
+
+  new_path="/usr/local/sbin:/usr/local/bin:${current}"
+
+  tmp="$(mktemp /etc/sudoers.d/.cloudflared-securepath.XXXXXX)"
+  cat >"$tmp" <<EOF
+# Managed by cloudflared-container-setup.sh
+# Lets "sudo cloudflared-container" find /usr/local/sbin/cloudflared-container.
+Defaults    secure_path = ${new_path}
+EOF
+  chmod 0440 "$tmp"
+  chown root:root "$tmp"
+
+  if ! visudo -cf "$tmp" >/dev/null 2>&1; then
+    rm -f "$tmp"
+    warn "Generated sudoers drop-in failed visudo validation; not installed. Run the command by full path: sudo /usr/local/sbin/cloudflared-container"
+    return 0
+  fi
+
+  mv -f "$tmp" "$dropin"
+  info "Installed ${dropin} (secure_path now: ${new_path})"
+}
+
 # Append profile.d alias definitions for one instance to the shared
 # aliases file. unit_base/alias_suffix let prod keep unsuffixed alias
 # names (cloudflared-status) while dev gets "-dev" suffixed names
@@ -1096,6 +1155,11 @@ main() {
   # Single merged management command (covers both prod and dev)
   #-----------------------------------------------------------------------
   install_management_command
+
+  #-----------------------------------------------------------------------
+  # sudo secure_path drop-in so "sudo cloudflared-container" resolves
+  #-----------------------------------------------------------------------
+  write_sudo_secure_path
 
   #-----------------------------------------------------------------------
   # Shared profile.d aliases
