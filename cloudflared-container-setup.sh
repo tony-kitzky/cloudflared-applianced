@@ -28,11 +28,15 @@
 #     are made to it (see container_iface / create_quadlet_rootless).
 #  4) Enable persistent journaling + per-user journals
 #  5) Enable boot-start for user services (linger) for each instance's user
-#  6) Write /etc/sysctl.d/99-cloudflared.conf to update system limits for ping users and udp socket buffers
-#  7) Pull cloudflared image (fully-qualified docker.io/cloudflare/cloudflared:<tag>) per instance
+#  6) Write /etc/sysctl.d/99-cloudflared.conf to update system limits for ping users and
+#      udp socket buffers.
+#  7) Pull cloudflared image (fully-qualified docker.io/cloudflare/cloudflared:<tag>) per
+#      instance.
 #  8) Create Quadlet base + drop-ins per instance:
-#      - prod unit: cloudflared.service (container file: cloudflared.container), user "<base>-prod"
-#      - dev unit:  cloudflared-dev.service (container file: cloudflared-dev.container), user "<base>-dev"
+#      - prod unit: cloudflared.service (container file: cloudflared.container),
+#         user "<base>-prod"
+#      - dev unit:  cloudflared-dev.service (container file: cloudflared-dev.container),
+#         user "<base>-dev"
 #      - dev drop-in files are suffixed "-dev" to keep them unambiguous
 #  9) Start each instance's systemd --user service
 # 10) Install a single merged /usr/local/sbin/cloudflared-container
@@ -686,10 +690,13 @@ action_upgrade() {
 
   echo
   info "Current image tag: ${current_tag:-unknown}"
-  read -r -p "Enter the new cloudflared image tag (e.g., 2025.11.1): " NEW_TAG
-  [[ -n "$NEW_TAG" ]] || die "Image tag cannot be empty"
+  read -r -p "Enter the new cloudflared image tag (e.g. YYYY.MM.DD or [latest]): " NEW_TAG
+  NEW_TAG="${NEW_TAG:-latest}"
 
-  if [[ "$NEW_TAG" == "$current_tag" ]]; then
+  # "latest" is a moving tag: pulling it again can fetch a newer build even
+  # though the tag name is unchanged, so only warn about a repeat for
+  # pinned (version) tags.
+  if [[ "$NEW_TAG" == "$current_tag" && "$NEW_TAG" != "latest" ]]; then
     read -r -p "New tag matches the current tag (${current_tag}). Continue anyway? [y/N]: " confirm_same
     [[ "${confirm_same,,}" == "y" ]] || { info "Upgrade cancelled."; return 0; }
   fi
@@ -1099,8 +1106,8 @@ main() {
   info "Configuring the 'prod' cloudflared container (user: ${CF_USER})"
   ensure_user "${CF_USER}"
 
-  read -r -p "Enter prod cloudflared image tag (e.g., 2025.11.1): " CF_TAG
-  [[ -n "${CF_TAG}" ]] || die "Image tag cannot be empty"
+  read -r -p "Enter prod cloudflared image tag (e.g. YYYY.MM.DD or 'latest') [latest]: " CF_TAG
+  CF_TAG="${CF_TAG:-latest}"
 
   echo
   read -r -s -p "Enter prod Cloudflare tunnel token (dashboard-generated): " CF_TOKEN
@@ -1131,8 +1138,8 @@ main() {
     info "Configuring the 'dev' cloudflared container (user: ${DEV_USER})"
     ensure_user "${DEV_USER}"
 
-    read -r -p "Enter dev cloudflared image tag (e.g., 2025.11.1): " DEV_TAG
-    [[ -n "${DEV_TAG}" ]] || die "Image tag cannot be empty"
+    read -r -p "Enter dev cloudflared image tag (e.g., 2025.11.1) [latest]: " DEV_TAG
+    DEV_TAG="${DEV_TAG:-latest}"
 
     echo
     read -r -s -p "Enter dev Cloudflare tunnel token (dashboard-generated): " DEV_TOKEN
