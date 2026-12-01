@@ -1146,9 +1146,8 @@ main() {
   info "Configuring the 'prod' cloudflared container (user: ${CF_USER})"
   ensure_user "${CF_USER}"
   read -r -p "Enter prod cloudflared image tag (e.g. YYYY.MM.DD or [latest]): " CF_TAG
->>>>>>> 498285233635a738f46f0348ef0113354c1c2f84
   CF_TAG="${CF_TAG:-latest}"
-
+  
   echo
   read -r -s -p "Enter prod Cloudflare tunnel token (dashboard-generated): " CF_TOKEN
   echo
