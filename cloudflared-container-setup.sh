@@ -28,15 +28,11 @@
 #     are made to it (see container_iface / create_quadlet_rootless).
 #  4) Enable persistent journaling + per-user journals
 #  5) Enable boot-start for user services (linger) for each instance's user
-#  6) Write /etc/sysctl.d/99-cloudflared.conf to update system limits for ping users and
-#      udp socket buffers.
-#  7) Pull cloudflared image (fully-qualified docker.io/cloudflare/cloudflared:<tag>) per
-#      instance.
+#  6) Write /etc/sysctl.d/99-cloudflared.conf to update system limits for ping users and udp socket buffers
+#  7) Pull cloudflared image (fully-qualified docker.io/cloudflare/cloudflared:<tag>) per instance
 #  8) Create Quadlet base + drop-ins per instance:
-#      - prod unit: cloudflared.service (container file: cloudflared.container),
-#         user "<base>-prod"
-#      - dev unit:  cloudflared-dev.service (container file: cloudflared-dev.container),
-#         user "<base>-dev"
+#      - prod unit: cloudflared.service (container file: cloudflared.container), user "<base>-prod"
+#      - dev unit:  cloudflared-dev.service (container file: cloudflared-dev.container), user "<base>-dev"
 #      - dev drop-in files are suffixed "-dev" to keep them unambiguous
 #  9) Start each instance's systemd --user service
 # 10) Install a single merged /usr/local/sbin/cloudflared-container
@@ -98,7 +94,7 @@ iface_exists() { ip link show dev "$1" >/dev/null 2>&1; }
 # whose ethtool-reported driver isn't one of the well-known
 # virtual/software interface drivers. This deliberately excludes lo,
 # veth*, docker/podman bridges, tunnel devices, and tap/pasta devices,
-# so only genuine NICs (eth0, eth1, ensX, enpXsY, ...) are counted --
+# so only genuine NICs (any naming scheme: ethN, ensN, enpXsY, ...) are counted --
 # used by main() to decide whether to prompt for container_iface at all.
 list_ethernet_ifaces() {
   local dev sys_path driver
@@ -112,6 +108,15 @@ list_ethernet_ifaces() {
     esac
     echo "$dev"
   done
+}
+
+# Print the interface that carries the host's IPv4 default route (lowest
+# metric first). Used only to pick a sensible default in the interface
+# prompt; prints nothing if there is no default route.
+default_route_iface() {
+  ip -4 route show default 2>/dev/null | \
+    awk '{m=0; for(i=1;i<=NF;i++){ if($i=="dev")d=$(i+1); if($i=="metric")m=$(i+1) } print m, d}' | \
+    sort -n | awk 'NR==1{print $2}'
 }
 
 user_exists() { id "$1" >/dev/null 2>&1; }
@@ -690,7 +695,7 @@ action_upgrade() {
 
   echo
   info "Current image tag: ${current_tag:-unknown}"
-  read -r -p "Enter the new cloudflared image tag (e.g. YYYY.MM.DD or [latest]): " NEW_TAG
+  read -r -p "Enter the new cloudflared image tag (e.g., 2025.11.1) [latest]: " NEW_TAG
   NEW_TAG="${NEW_TAG:-latest}"
 
   # "latest" is a moving tag: pulling it again can fetch a newer build even
@@ -1051,8 +1056,6 @@ EOF
 main() {
   require_root
 
-  iface_exists eth0 || die "Interface eth0 not found. This script expects eth0 as the primary NIC."
-
   install_packages
 
   #-----------------------------------------------------------------------
@@ -1082,18 +1085,55 @@ main() {
     container_iface="${eth_ifaces[0]}"
     info "Only one physical Ethernet adapter found (${container_iface}); using it for the container with no prompt."
   else
+    # The adapter carrying the host's default route is normally the host's
+    # own management path. The container is meant to be isolated onto a
+    # DIFFERENT adapter, so that one is labelled but never offered as the
+    # default. With exactly two adapters the other one is the default;
+    # with more (or none distinguishable) the operator must choose.
+    local default_iface="" default_idx="" i=0 choice
+    local -a non_primary_idx=()
+    default_iface="$(default_route_iface || true)"
+
     if [[ "${#eth_ifaces[@]}" -eq 0 ]]; then
       warn "Could not detect any physical Ethernet adapters; falling back to a manual prompt."
     else
-      info "Detected Ethernet adapters: ${eth_ifaces[*]}"
+      echo "Detected Ethernet adapters:"
+      for i in "${!eth_ifaces[@]}"; do
+        local addr marker=""
+        addr="$(ip -4 -o addr show dev "${eth_ifaces[$i]}" 2>/dev/null | awk '{print $4}' | paste -sd, - || true)"
+        if [[ "${eth_ifaces[$i]}" == "$default_iface" ]]; then
+          marker="  (host default route -- usually the host's own interface)"
+        else
+          non_primary_idx+=("$((i + 1))")
+        fi
+        printf '  %d) %s  [%s]%s\n' "$((i + 1))" "${eth_ifaces[$i]}" "${addr:-no IPv4}" "$marker"
+      done
+      if [[ "${#non_primary_idx[@]}" -eq 1 && -n "$default_iface" ]]; then
+        default_idx="${non_primary_idx[0]}"
+      fi
     fi
+
     while true; do
-      read -r -p "Enter the network interface the container should use [eth0]: " container_iface
-      container_iface="${container_iface:-eth0}"
-      if iface_exists "${container_iface}"; then
+      if [[ "${#eth_ifaces[@]}" -eq 0 ]]; then
+        read -r -p "Enter the network interface name the container should use: " choice
+      elif [[ -n "$default_idx" ]]; then
+        read -r -p "Select the interface the container should use (number or name) [${default_idx}]: " choice
+        choice="${choice:-$default_idx}"
+      else
+        read -r -p "Select the interface the container should use (number or name): " choice
+      fi
+
+      # Accept a menu number or an interface name.
+      if [[ "$choice" =~ ^[0-9]+$ && "$choice" -ge 1 && "$choice" -le "${#eth_ifaces[@]}" ]]; then
+        container_iface="${eth_ifaces[$((choice - 1))]}"
+      else
+        container_iface="$choice"
+      fi
+
+      if [[ -n "$container_iface" ]] && iface_exists "${container_iface}"; then
         break
       fi
-      warn "Interface not found: ${container_iface}"
+      warn "Interface not found: ${container_iface:-<empty>}"
     done
   fi
 
@@ -1106,7 +1146,7 @@ main() {
   info "Configuring the 'prod' cloudflared container (user: ${CF_USER})"
   ensure_user "${CF_USER}"
 
-  read -r -p "Enter prod cloudflared image tag (e.g. YYYY.MM.DD or 'latest') [latest]: " CF_TAG
+  read -r -p "Enter prod cloudflared image tag (e.g., 2025.11.1) [latest]: " CF_TAG
   CF_TAG="${CF_TAG:-latest}"
 
   echo
