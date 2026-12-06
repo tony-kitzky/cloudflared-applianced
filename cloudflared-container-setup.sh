@@ -925,7 +925,7 @@ After=network-online.target
 
 [Container]
 ContainerName=${container_name}
-Exec=tunnel --no-autoupdate --protocol quic run
+Exec=tunnel --no-autoupdate --protocol quic --post-quantum run
 Network=pasta:-i,${container_iface},--outbound-if4,${container_iface}
 
 [Service]
