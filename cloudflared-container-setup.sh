@@ -4,7 +4,7 @@
 # Setup environment on Alma Linux 9 server to run rootless container for
 #  CloudflareD tunnel daemon.
 #
-# Vibe coded with Cloude Sonet 4.6 on December 1, 2026.
+# Vibe coded with Cloude Sonet 4.6 on July 27, 2026.
 #   -- https://www.perplexity.ai/search/914c5f0b-13c3-4605-a520-7f495d7792b9
 #
 # Implements:
@@ -108,6 +108,24 @@ list_ethernet_ifaces() {
     esac
     echo "$dev"
   done
+}
+
+# Print the host's own hostname exactly as set (full form, may include a
+# domain). A rootless Podman container otherwise gets the first 12
+# characters of its container ID as its hostname, and cloudflared reports
+# that to Cloudflare, so the dashboard's Replicas "Hostname" column shows
+# a random hex string instead of the server's name. $1 = "prod" or "dev";
+# dev gets a "-dev" suffix so the two replicas on one server stay
+# distinguishable. Prints nothing if no hostname can be determined.
+container_hostname_for_instance() {
+  local instance="$1" host
+  host="$(hostname 2>/dev/null || true)"
+  [[ -n "$host" && "$host" != "localhost" && "$host" != "localhost.localdomain" ]] || return 0
+  if [[ "$instance" == "dev" ]]; then
+    echo "${host}-dev"
+  else
+    echo "$host"
+  fi
 }
 
 # Print the interface that carries the host's IPv4 default route (lowest
@@ -461,6 +479,20 @@ check_tunnel_protocol() {
   return 0
 }
 
+# Print the host's own hostname exactly as set (full form, may include a
+# domain) for the current instance: prod = hostname, dev = hostname-dev.
+# Prints nothing if no usable hostname is available.
+container_hostname_for_instance() {
+  local host
+  host="$(hostname 2>/dev/null || true)"
+  [[ -n "$host" && "$host" != "localhost" && "$host" != "localhost.localdomain" ]] || return 0
+  if [[ "$INSTANCE" == "dev" ]]; then
+    echo "${host}-dev"
+  else
+    echo "$host"
+  fi
+}
+
 # Try to auto-detect a sensible default base username by scanning for any
 # existing "<base>-prod" or "<base>-dev" account with a Quadlet container
 # file already in place. Falls back to "cloudflared" if nothing is found.
@@ -653,6 +685,52 @@ repair_pasta_network_line() {
   fi
 }
 
+# Ensure the Quadlet .container unit sets HostName= to the server's own
+# hostname (dev instances: hostname-dev). Without it Podman uses the first
+# 12 characters of the container ID, which cloudflared reports as the
+# replica's hostname -- so the Cloudflare dashboard shows a random hex
+# string instead of the server's name. Adds the line if missing, rewrites
+# it if the server was renamed or it differs, and leaves it alone when it
+# already matches, so repeated upgrades are idempotent. Called from
+# action_upgrade so existing deployments pick it up without a reinstall.
+repair_hostname_line() {
+  [[ -f "$CONTAINER_FILE" ]] || { warn "Container unit not found, skipping hostname fix: ${CONTAINER_FILE}"; return 0; }
+
+  local desired_host
+  desired_host="$(container_hostname_for_instance)"
+  if [[ -z "$desired_host" ]]; then
+    warn "Could not determine this server's hostname; not changing HostName= in ${CONTAINER_FILE}."
+    return 0
+  fi
+
+  local desired_line="HostName=${desired_host}"
+  local existing_line
+  existing_line="$(grep -E '^HostName=' "$CONTAINER_FILE" 2>/dev/null | head -n1 || true)"
+
+  if [[ "$existing_line" == "$desired_line" ]]; then
+    info "HostName= line already correct (${desired_line})."
+    return 0
+  fi
+
+  info "Setting ${desired_line} in ${CONTAINER_FILE}"
+  if [[ -n "$existing_line" ]]; then
+    # Replace every HostName= line with the desired one (first match only
+    # is kept if duplicates exist), avoiding sed-special characters in the
+    # hostname by using awk.
+    awk -v new="$desired_line" '
+      /^HostName=/ { if (!done) { print new; done=1 } ; next }
+      { print }
+    ' "$CONTAINER_FILE" >"${CONTAINER_FILE}.tmp" && mv -f "${CONTAINER_FILE}.tmp" "$CONTAINER_FILE"
+  else
+    awk -v new="$desired_line" '
+      { print }
+      /^ContainerName=/ && !done { print new; done=1 }
+    ' "$CONTAINER_FILE" >"${CONTAINER_FILE}.tmp" && mv -f "${CONTAINER_FILE}.tmp" "$CONTAINER_FILE"
+  fi
+  chown "${CF_USER}:${CF_USER}" "$CONTAINER_FILE"
+  chmod 0600 "$CONTAINER_FILE"
+}
+
 # Ensure the Quadlet .container unit's Exec= line pins the tunnel
 # transport to "--protocol quic". Installs created before this flag was
 # added have no such option in their Exec= line at all; called from
@@ -722,6 +800,7 @@ action_upgrade() {
 
   repair_pasta_network_line
   repair_exec_protocol_flag
+  repair_hostname_line
 
   info "Reloading systemd --user daemon for user: ${CF_USER}"
   user_systemctl "$CF_USER" daemon-reload || die "Failed to reload user daemon"
@@ -792,7 +871,7 @@ print_menu() {
   echo "  2) Restart container"
   echo "  3) Stop container"
   echo "  4) Start container"
-  echo "  5) Upgrade container (change image tag, repair pasta network line and protocol flag)"
+  echo "  5) Upgrade container (change image tag, repair pasta network line, protocol flag and hostname)"
   echo "  6) Change tunnel token"
   echo "  7) Reload systemd --user daemon"
   echo "  8) Switch base username / prod-dev instance"
@@ -912,6 +991,14 @@ create_quadlet_rootless() {
   token_dropin="${dropin_dir}/50-token${suffix}.conf"
   env_file="${dropin_dir}/cloudflared${suffix}.env"
 
+  local host_name host_line=""
+  host_name="$(container_hostname_for_instance "$instance")"
+  if [[ -n "$host_name" ]]; then
+    host_line="HostName=${host_name}"$'\n'
+  else
+    warn "Could not determine the host's hostname; the container will report a random ID as its hostname."
+  fi
+
   info "Creating Quadlet files for instance '${instance}' (unit: ${unit_base}.service) under user $u"
 
   install -d -m 0700 -o "$u" -g "$u" "$quadlet_dir"
@@ -925,7 +1012,7 @@ After=network-online.target
 
 [Container]
 ContainerName=${container_name}
-Exec=tunnel --no-autoupdate --protocol quic --post-quantum run
+${host_line}Exec=tunnel --no-autoupdate --protocol quic run
 Network=pasta:-i,${container_iface},--outbound-if4,${container_iface}
 
 [Service]
@@ -1145,9 +1232,10 @@ main() {
   echo
   info "Configuring the 'prod' cloudflared container (user: ${CF_USER})"
   ensure_user "${CF_USER}"
-  read -r -p "Enter prod cloudflared image tag (e.g. YYYY.MM.DD or [latest]): " CF_TAG
+
+  read -r -p "Enter prod cloudflared image tag (e.g., 2025.11.1) [latest]: " CF_TAG
   CF_TAG="${CF_TAG:-latest}"
-  
+
   echo
   read -r -s -p "Enter prod Cloudflare tunnel token (dashboard-generated): " CF_TOKEN
   echo
