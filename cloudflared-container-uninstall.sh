@@ -56,6 +56,9 @@
 #     -prod/-dev named commands left by older setup script versions)
 #  8b) Remove /etc/sudoers.d/cloudflared-container-securepath (sudo
 #     secure_path drop-in added by the setup script)
+#  8c) Remove the Ubuntu networkd-dispatcher default-route hook
+#     (50-<iface>-default-route) and its static default route,
+#     if the setup script wrote one
 #  9) Remove subuid/subgid ranges this setup allocated (only the range the
 #     setup script adds: 100000-165535), IF each instance's user account is
 #     not being kept for other purposes. If prod and dev share the same
@@ -498,6 +501,31 @@ remove_sudo_secure_path() {
 }
 
 #------------------------------------------------------------------------------
+# 8c) Remove the Ubuntu default-route hook(s) written by the setup script
+#     (/etc/networkd-dispatcher/routable.d/50-<iface>-default-route)
+#     and the static default route those hooks installed. A no-op on hosts
+#     where the setup script wrote no hook (RHEL, or an interface that
+#     learned its default route from DHCP).
+#------------------------------------------------------------------------------
+remove_iface_default_route_hooks() {
+  local hook iface found=0
+  for hook in /etc/networkd-dispatcher/routable.d/50-*-default-route /etc/networkd-dispatcher/routable.d/50-cloudflared-*-default-route; do
+    [[ -f "$hook" ]] || continue
+    # Only remove hooks this setup script wrote (marker comment on line 2).
+    grep -q 'Written by cloudflared-container-setup.sh' "$hook" || continue
+    found=1
+    iface="$(sed -n 's/^CF_IFACE=//p' "$hook" | head -n1)"
+    info "Removing default-route hook: $hook"
+    rm -f "$hook"
+    if [[ -n "$iface" ]] && ip -4 route show default dev "$iface" proto static 2>/dev/null | grep -q .; then
+      info "Removing the static default route on ${iface} added by the hook"
+      ip route del default dev "$iface" proto static 2>/dev/null || warn "Could not remove the default route on ${iface}"
+    fi
+  done
+  [[ "$found" -eq 1 ]] || info "No default-route hook found (may already be removed, or not needed on this host)"
+}
+
+#------------------------------------------------------------------------------
 # 8) Remove the single merged /usr/local/sbin/cloudflared-container
 #    management command installed by cloudflared-container-setup.sh
 #    (also removes older-style per-instance -prod/-dev named commands
@@ -681,6 +709,7 @@ main() {
 
   # 8. Remove the single merged cloudflared-container management command
   remove_management_command
+  remove_iface_default_route_hooks
 
   # 8b. Remove the sudo secure_path drop-in
   remove_sudo_secure_path
@@ -727,6 +756,7 @@ main() {
   echo "  - /etc/profile.d/cloudflared-aliases.sh removed"
   echo "  - /usr/local/sbin/cloudflared-container management command removed"
   echo "  - /etc/sudoers.d/cloudflared-container-securepath removed"
+  echo "  - Ubuntu default-route hook /etc/networkd-dispatcher/routable.d/50-<iface>-default-route removed, if present"
   if [[ "$REMOVE_USER" == "y" ]]; then
     echo "  - subuid/subgid range removed and prod user account '${CF_USER}' deleted"
   fi

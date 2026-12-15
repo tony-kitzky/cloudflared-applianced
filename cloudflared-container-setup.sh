@@ -33,6 +33,15 @@
 #     handed to the container via pasta and left untouched on the host
 #     routing table -- no static routes or ipv4.never-default changes
 #     are made to it (see container_iface / create_quadlet_rootless).
+#     The one exception is Ubuntu, step 3c below, when DHCP supplies no
+#     gateway for that interface.
+#  3c) Ubuntu only: if the chosen interface has no DHCP-learned default
+#     route (for example an Azure secondary NIC, where DHCP supplies an
+#     address but no gateway), install a networkd-dispatcher hook,
+#     /etc/networkd-dispatcher/routable.d/50-<iface>-default-route,
+#     that adds "default via <first subnet address>" for that interface
+#     whenever it becomes routable. The interface name is the one chosen
+#     at the prompt. Skipped on RHEL and when DHCP already provides a route.
 #  4) Enable persistent journaling + per-user journals
 #  5) Enable boot-start for user services (linger) for each instance's user
 #  6) Write /etc/sysctl.d/99-cloudflared.conf to update system limits for ping users and udp socket buffers
@@ -453,6 +462,86 @@ pull_cloudflared_image_rootless() {
 
   info "Pulling image as rootless user $u: docker.io/cloudflare/cloudflared:${tag}"
   sudo -H -u "$u" bash -lc "cd '$homedir' && podman pull 'docker.io/cloudflare/cloudflared:${tag}'"
+}
+
+# Ubuntu only. Some clouds (Azure) give a secondary NIC an address by DHCP
+# but no gateway (no ROUTER / classless-routes option), so the interface
+# has no default route. pasta needs a default gateway on the container
+# interface ("-i <iface>" copies it into the container), so without one
+# the container has no IPv4 path out and DNS fails ("network is
+# unreachable").
+#
+# When the chosen interface has no DHCP-learned default route, write a
+# networkd-dispatcher hook that runs whenever that interface becomes
+# routable and installs "default via <first address of the subnet>" with
+# the interface's own route metric. The first subnet address is the
+# gateway convention on Azure; it is derived from the interface's live
+# address, so no gateway IP is hard-coded. The interface name comes from
+# the prompt (container_iface) -- nothing is assumed to be "eth1".
+#
+# Does nothing on RHEL-family hosts (NetworkManager manages routes there)
+# or when the interface already learned a default route from DHCP.
+# $1 = container interface
+ensure_iface_default_route_ubuntu() {
+  local iface="$1"
+  [[ "${OS_FAMILY}" == "ubuntu" ]] || return 0
+  [[ -n "$iface" ]] || return 0
+
+  if ip -4 route show default dev "$iface" 2>/dev/null | grep -q 'proto dhcp'; then
+    info "Interface ${iface} already has a DHCP-learned default route; no route hook needed."
+    return 0
+  fi
+
+  local hook_dir="/etc/networkd-dispatcher/routable.d"
+  local hook="${hook_dir}/50-${iface}-default-route"
+
+  # The hook only fires for interfaces managed by systemd-networkd.
+  local nstate
+  nstate="$(networkctl list --no-legend --no-pager 2>/dev/null | awk -v i="$iface" '$2==i{print $NF}')"
+  if [[ "$nstate" != "configured" ]]; then
+    warn "${iface} is not managed by systemd-networkd (state: ${nstate:-unknown}); a persistent route hook was not installed."
+    warn "Add a default route for ${iface} with your network manager if it has none (see 'ip route show dev ${iface}')."
+    return 0
+  fi
+
+  if ! dpkg -s networkd-dispatcher >/dev/null 2>&1; then
+    info "Installing networkd-dispatcher (runs the default-route hook for ${iface})"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y networkd-dispatcher
+  fi
+  systemctl enable --now networkd-dispatcher >/dev/null 2>&1 || \
+    warn "Could not enable networkd-dispatcher; the route hook may not run at boot."
+
+  if [[ -f "$hook" ]] && ! grep -q 'Written by cloudflared-container-setup.sh' "$hook"; then
+    warn "Replacing existing hook ${hook} (not written by this script) with the generated one."
+  fi
+  info "Interface ${iface} has no DHCP-learned default route; installing ${hook}"
+  install -d -m 755 "$hook_dir"
+  {
+    echo '#!/bin/bash'
+    echo '# Written by cloudflared-container-setup.sh. Removed by cloudflared-container-uninstall.sh.'
+    printf 'CF_IFACE=%q\n' "$iface"
+    cat <<'HOOK_EOF'
+# The DHCP service on this interface supplies an address but no gateway,
+# so add "default via <first address of the subnet>" when it is routable.
+[[ "${IFACE:-}" == "$CF_IFACE" ]] || exit 0
+cidr="$(ip -4 -o addr show dev "$CF_IFACE" scope global | awk '{print $4; exit}')"
+[[ -n "$cidr" ]] || exit 0
+len="${cidr#*/}"
+[[ "$len" -le 30 ]] || exit 0
+IFS=. read -r a b c d <<<"${cidr%/*}"
+addr=$(( (a << 24) | (b << 16) | (c << 8) | d ))
+mask=$(( (0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF ))
+gw=$(( (addr & mask) + 1 ))
+gw="$(( (gw >> 24) & 255 )).$(( (gw >> 16) & 255 )).$(( (gw >> 8) & 255 )).$(( gw & 255 ))"
+metric="$(ip -4 route show dev "$CF_IFACE" proto kernel | awk '{for(i=1;i<=NF;i++) if($i=="metric"){print $(i+1); exit}}')"
+exec ip route replace default via "$gw" dev "$CF_IFACE" proto static metric "${metric:-200}"
+HOOK_EOF
+  } >"$hook"
+  chmod 755 "$hook"
+
+  # Apply now as well, so the container can start without a reboot.
+  IFACE="$iface" "$hook" || warn "Could not add the default route for ${iface} now; it will be added when the link next becomes routable."
+  info "Default routes for ${iface}: $(ip -4 route show default dev "$iface" 2>/dev/null | paste -sd';' - || true)"
 }
 
 # Install the single merged management command, which prompts for a base
@@ -1402,6 +1491,10 @@ main() {
   fi
 
   info "Container will be isolated to interface: ${container_iface} (pasta -i ${container_iface}; host routing table left unchanged)"
+
+  # Ubuntu only: if this interface has no DHCP-learned default route (for
+  # example an Azure secondary NIC), install a persistent route hook.
+  ensure_iface_default_route_ubuntu "${container_iface}"
 
   #-----------------------------------------------------------------------
   # "prod" instance (always installed)
