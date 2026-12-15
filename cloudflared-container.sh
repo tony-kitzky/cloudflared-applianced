@@ -436,13 +436,23 @@ repair_exec_protocol_flag() {
 # 5) Upgrade the cloudflared container
 #------------------------------------------------------------------------------
 action_upgrade() {
-  [[ -f "$IMAGE_DROPIN" ]] || die "Image drop-in not found: ${IMAGE_DROPIN}"
+  # Where the Image= line lives: the 40-image drop-in (Podman >= 5.0 installs)
+  # or the main .container file (single-file installs made for older Podman,
+  # whose Quadlet ignores drop-ins, e.g. Ubuntu 24.04's 4.9.3).
+  local image_file=""
+  if [[ -f "$IMAGE_DROPIN" ]]; then
+    image_file="$IMAGE_DROPIN"
+  elif [[ -f "$CONTAINER_FILE" ]] && grep -q '^Image=' "$CONTAINER_FILE"; then
+    image_file="$CONTAINER_FILE"
+  else
+    die "Image setting not found: no ${IMAGE_DROPIN} and no Image= line in ${CONTAINER_FILE}"
+  fi
 
   local current_tag=""
   # `|| true` guards against grep's non-zero "no match" exit under
   # `set -o pipefail` silently killing the script (see comment on
   # resolve_ipv4_addresses for the same failure mode).
-  current_tag="$(grep -E '^Image=' "$IMAGE_DROPIN" 2>/dev/null | sed -E 's#^Image=docker\.io/cloudflare/cloudflared:##' || true)"
+  current_tag="$(grep -E '^Image=' "$image_file" 2>/dev/null | sed -E 's#^Image=docker\.io/cloudflare/cloudflared:##' || true)"
 
   echo
   info "Current image tag: ${current_tag:-unknown}"
@@ -462,14 +472,20 @@ action_upgrade() {
   info "Pulling new image as user ${CF_USER}: ${new_image}"
   user_run "$CF_USER" "podman pull '${new_image}'" || die "Failed to pull image: ${new_image}"
 
-  info "Updating image drop-in: ${IMAGE_DROPIN}"
-  {
-    echo "[Container]"
-    echo "Image=${new_image}"
-    echo "Pull=never"
-  } >"${IMAGE_DROPIN}"
-  chown "${CF_USER}:${CF_USER}" "${IMAGE_DROPIN}"
-  chmod 0600 "${IMAGE_DROPIN}"
+  if [[ "$image_file" == "$IMAGE_DROPIN" ]]; then
+    info "Updating image drop-in: ${IMAGE_DROPIN}"
+    {
+      echo "[Container]"
+      echo "Image=${new_image}"
+      echo "Pull=never"
+    } >"${IMAGE_DROPIN}"
+    chown "${CF_USER}:${CF_USER}" "${IMAGE_DROPIN}"
+    chmod 0600 "${IMAGE_DROPIN}"
+  else
+    info "Updating Image= in ${CONTAINER_FILE}"
+    sed -i -E "s#^Image=.*#Image=${new_image}#" "$CONTAINER_FILE"
+    grep -q '^Pull=' "$CONTAINER_FILE" || sed -i -E "/^Image=/a Pull=never" "$CONTAINER_FILE"
+  fi
 
   repair_pasta_network_line
   repair_exec_protocol_flag

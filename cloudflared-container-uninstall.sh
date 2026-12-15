@@ -736,7 +736,11 @@ main() {
   echo
   info "Not removed (shared system state, left for you to review):"
   echo "  - Packages: podman, passt -- remove manually if unused elsewhere:"
-  echo "      sudo dnf remove podman passt"
+  if command -v dnf >/dev/null 2>&1; then
+    echo "      sudo dnf remove podman passt"
+  else
+    echo "      sudo apt-get remove podman passt"
+  fi
   echo "  - On hosts set up by an older, pre-pasta version of the setup script: any policy-routed interface's original NetworkManager gateway value (not recorded) -- set manually if needed:"
   echo "      nmcli con mod <connection> ipv4.gateway <ip>"
   echo

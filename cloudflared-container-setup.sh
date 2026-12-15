@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 #------------------------------------------------------------------------------
 # cloudflared-container-setup.sh
-# Setup environment on Alma Linux 9 server to run rootless container for
+# Setup environment on a RHEL-family 9 server (RHEL, AlmaLinux, Rocky Linux)
+#  or an Ubuntu Server 24.04 server to run rootless container for
 #  CloudflareD tunnel daemon.
 #
 # Vibe coded with Cloude Sonet 4.6 on July 27, 2026.
 #   -- https://www.perplexity.ai/search/914c5f0b-13c3-4605-a520-7f495d7792b9
 #
 # Implements:
-#  1) Install packages: podman, passt
+#  1) Detect the OS family from /etc/os-release and install packages:
+#      - RHEL family (rhel/centos/fedora-like IDs): dnf install podman passt
+#      - Ubuntu:  apt-get install podman passt uidmap dbus-user-session sudo
+#     Podman >= 5.0 gets the Quadlet drop-in layout (<unit>.container.d/*.conf).
+#     Older Podman (Ubuntu 24.04 ships 4.9.3, whose Quadlet ignores drop-ins)
+#     gets a single self-contained <unit>.container file instead; the
+#     management command handles both layouts.
 #  2) Prompt once for a base username (default: cloudflared). The prod
 #     instance always runs as "<base>-prod" (created if missing):
 #      a) cloudflared image tag
@@ -85,6 +92,55 @@ info() { echo "INFO: $*" >&2; }
 warn() { echo "WARN: $*" >&2; }
 
 require_root() { [[ "${EUID}" -eq 0 ]] || die "Run as root: sudo bash $0"; }
+
+# OS family and package manager, set by detect_os().
+#   OS_FAMILY: "rhel" (dnf) or "ubuntu" (apt)
+OS_FAMILY=""
+PKG_MGR=""
+
+# Detect the OS family from /etc/os-release. ID_LIKE is checked as well as
+# ID so derivatives work (AlmaLinux/Rocky report ID_LIKE="rhel centos
+# fedora"). Anything else stops here with a clear message rather than
+# failing later on a missing package manager.
+detect_os() {
+  [[ -r /etc/os-release ]] || die "Cannot read /etc/os-release; unable to detect the operating system."
+
+  local os_id os_like os_pretty
+  os_id="$(. /etc/os-release; echo "${ID:-}")"
+  os_like="$(. /etc/os-release; echo "${ID_LIKE:-}")"
+  os_pretty="$(. /etc/os-release; echo "${PRETTY_NAME:-${NAME:-unknown}}")"
+
+  case " ${os_id} ${os_like} " in
+    *" ubuntu "*)
+      OS_FAMILY="ubuntu"
+      PKG_MGR="apt"
+      command -v apt-get >/dev/null 2>&1 || die "apt-get not found on a system detected as Ubuntu."
+      ;;
+    *" rhel "*|*" centos "*|*" fedora "*)
+      OS_FAMILY="rhel"
+      PKG_MGR="dnf"
+      command -v dnf >/dev/null 2>&1 || die "dnf not found on a system detected as RHEL family."
+      ;;
+    *)
+      die "Unsupported operating system: ${os_pretty} (ID=${os_id:-unknown}). Supported: RHEL family (RHEL, AlmaLinux, Rocky Linux) with dnf, and Ubuntu with apt."
+      ;;
+  esac
+
+  info "Detected OS: ${os_pretty} (family: ${OS_FAMILY}, package manager: ${PKG_MGR})"
+}
+
+# Podman version as plain dotted digits (e.g. "4.9.3"). Set by
+# verify_podman_quadlet() after the packages are installed.
+PODMAN_VERSION=""
+
+# version_ge A B: true if version A >= version B (sort -V comparison).
+version_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]; }
+
+# Quadlet drop-in directories (<unit>.container.d/*.conf) were added in
+# Podman 5.0.0. Older Podman (e.g. Ubuntu 24.04's 4.9.3) fails to generate
+# the unit with "no Image or Rootfs key specified" when Image= lives only
+# in a drop-in, so those hosts get one self-contained .container file.
+podman_supports_dropins() { version_ge "${PODMAN_VERSION:-0}" "5.0"; }
 
 iface_exists() { ip link show dev "$1" >/dev/null 2>&1; }
 
@@ -259,8 +315,48 @@ check_tunnel_protocol() {
 }
 
 install_packages() {
-  info "Installing packages: podman, passt"
-  dnf install -y podman passt >/dev/null
+  case "$PKG_MGR" in
+    dnf)
+      info "Installing packages (dnf): podman, passt"
+      dnf install -y podman passt >/dev/null
+      ;;
+    apt)
+      # uidmap provides newuidmap/newgidmap (rootless user namespaces);
+      # dbus-user-session lets "systemctl --user" reach each user's bus;
+      # sudo is used by this script to act as the rootless users.
+      # passt lives in Ubuntu's "universe" component.
+      info "Installing packages (apt): podman, passt, uidmap, dbus-user-session, sudo"
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq >/dev/null || die "apt-get update failed."
+      apt-get install -y -qq podman passt uidmap dbus-user-session sudo >/dev/null \
+        || die "apt-get install failed. passt is in Ubuntu's 'universe' component; enable it with: add-apt-repository universe"
+      ;;
+    *)
+      die "Internal error: no package manager selected (detect_os did not run)."
+      ;;
+  esac
+
+  verify_podman_quadlet
+}
+
+# Confirm the installed Podman can run Quadlet units, and record its version
+# so create_quadlet_rootless() can pick the matching file layout.
+verify_podman_quadlet() {
+  PODMAN_VERSION="$(podman --version 2>/dev/null | awk '{print $NF}' | sed -E 's/[^0-9.].*$//' || true)"
+  [[ -n "$PODMAN_VERSION" ]] || die "podman is not usable after installation (podman --version failed)."
+
+  # Quadlet needs 4.4+; the Pull= key used below needs 4.6+.
+  version_ge "$PODMAN_VERSION" "4.6" \
+    || die "Podman ${PODMAN_VERSION} is too old: Quadlet with the Pull= key needs Podman 4.6 or newer (Ubuntu 22.04 ships 3.4.4; use Ubuntu 24.04)."
+
+  [[ -e /usr/lib/systemd/user-generators/podman-user-generator ]] \
+    || warn "Podman's systemd user generator was not found at /usr/lib/systemd/user-generators/podman-user-generator; Quadlet units may not be generated."
+
+  if podman_supports_dropins; then
+    info "Podman ${PODMAN_VERSION}: using the Quadlet drop-in layout (<unit>.container.d/*.conf)."
+  else
+    info "Podman ${PODMAN_VERSION} is older than 5.0 and ignores Quadlet drop-ins: using a single self-contained <unit>.container file."
+  fi
 }
 
 enable_persistent_journaling() {
@@ -284,17 +380,58 @@ enable_linger_for_user() {
   local u="$1"
   info "Enabling linger (boot-start for systemd --user) for user: $u"
   loginctl enable-linger "$u"
+
+  # enable-linger returns before the user's systemd manager is running. Start
+  # it and wait for its control socket so the next "systemctl --user" call
+  # does not race it (seen on Ubuntu, where it comes up more slowly).
+  local uid i
+  uid="$(user_uid "$u")"
+  systemctl is-active --quiet "user@${uid}.service" || systemctl start "user@${uid}.service" || \
+    warn "Could not start user@${uid}.service for ${u}"
+  for i in $(seq 1 30); do
+    [[ -S "/run/user/${uid}/systemd/private" ]] && break
+    sleep 1
+  done
+  [[ -S "/run/user/${uid}/systemd/private" ]] || warn "The systemd user manager for ${u} did not become ready within 30s; later steps may fail."
+}
+
+# True if group $1 (default 65532) is already inside the kernel's
+# ping_group_range for the given IP version ("ipv4" or "ipv6"). Ubuntu's
+# defaults ("0 2147483647") already cover it; RHEL's default ("1 0",
+# ICMP echo sockets disabled) does not.
+ping_range_covers_gid() {
+  local ver="$1" gid="${2:-65532}" f lo hi
+  f="/proc/sys/net/${ver}/ping_group_range"
+  [[ -r "$f" ]] || return 1
+  read -r lo hi <"$f" || return 1
+  (( lo <= gid && gid <= hi ))
 }
 
 write_sysctl_cloudflared() {
   info "Writing /etc/sysctl.d/99-cloudflared.conf"
 
-  cat >/etc/sysctl.d/99-cloudflared.conf <<'EOF'
+  {
+    cat <<'EOF'
 # Cloudflared ICMP proxy enablement and QUIC UDP socket buffer ceilings.
 
-# Allow the cloudflared container's nonroot group (65532) to create ICMP echo sockets.
-net.ipv4.ping_group_range = 0 65532
-net.ipv6.ping_group_range = 0 65532
+EOF
+
+    # Only narrow/set ping_group_range when the host does not already allow
+    # the container's nonroot group (65532); otherwise (Ubuntu) this would
+    # shrink a wider default range.
+    echo "# Allow the cloudflared container's nonroot group (65532) to create ICMP echo sockets."
+    if ping_range_covers_gid ipv4; then
+      echo "# net.ipv4.ping_group_range: host default already covers group 65532; left unchanged."
+    else
+      echo "net.ipv4.ping_group_range = 0 65532"
+    fi
+    if ping_range_covers_gid ipv6; then
+      echo "# net.ipv6.ping_group_range: host default already covers group 65532; left unchanged."
+    else
+      echo "net.ipv6.ping_group_range = 0 65532"
+    fi
+
+    cat <<'EOF'
 
 # Allow asymetric "loose" return-path on eth1 (required in Azure).
 net.ipv4.conf.all.rp_filter = 2
@@ -303,6 +440,7 @@ net.ipv4.conf.all.rp_filter = 2
 net.core.rmem_max = 12000000
 net.core.wmem_max = 12000000
 EOF
+  } >/etc/sysctl.d/99-cloudflared.conf
 
   sysctl --system >/dev/null
 }
@@ -766,13 +904,23 @@ repair_exec_protocol_flag() {
 # 5) Upgrade the cloudflared container
 #------------------------------------------------------------------------------
 action_upgrade() {
-  [[ -f "$IMAGE_DROPIN" ]] || die "Image drop-in not found: ${IMAGE_DROPIN}"
+  # Where the Image= line lives: the 40-image drop-in (Podman >= 5.0 installs)
+  # or the main .container file (single-file installs made for older Podman,
+  # whose Quadlet ignores drop-ins, e.g. Ubuntu 24.04's 4.9.3).
+  local image_file=""
+  if [[ -f "$IMAGE_DROPIN" ]]; then
+    image_file="$IMAGE_DROPIN"
+  elif [[ -f "$CONTAINER_FILE" ]] && grep -q '^Image=' "$CONTAINER_FILE"; then
+    image_file="$CONTAINER_FILE"
+  else
+    die "Image setting not found: no ${IMAGE_DROPIN} and no Image= line in ${CONTAINER_FILE}"
+  fi
 
   local current_tag=""
   # `|| true` guards against grep's non-zero "no match" exit under
   # `set -o pipefail` silently killing the script (see comment on
   # resolve_ipv4_addresses for the same failure mode).
-  current_tag="$(grep -E '^Image=' "$IMAGE_DROPIN" 2>/dev/null | sed -E 's#^Image=docker\.io/cloudflare/cloudflared:##' || true)"
+  current_tag="$(grep -E '^Image=' "$image_file" 2>/dev/null | sed -E 's#^Image=docker\.io/cloudflare/cloudflared:##' || true)"
 
   echo
   info "Current image tag: ${current_tag:-unknown}"
@@ -792,14 +940,20 @@ action_upgrade() {
   info "Pulling new image as user ${CF_USER}: ${new_image}"
   user_run "$CF_USER" "podman pull '${new_image}'" || die "Failed to pull image: ${new_image}"
 
-  info "Updating image drop-in: ${IMAGE_DROPIN}"
-  {
-    echo "[Container]"
-    echo "Image=${new_image}"
-    echo "Pull=never"
-  } >"${IMAGE_DROPIN}"
-  chown "${CF_USER}:${CF_USER}" "${IMAGE_DROPIN}"
-  chmod 0600 "${IMAGE_DROPIN}"
+  if [[ "$image_file" == "$IMAGE_DROPIN" ]]; then
+    info "Updating image drop-in: ${IMAGE_DROPIN}"
+    {
+      echo "[Container]"
+      echo "Image=${new_image}"
+      echo "Pull=never"
+    } >"${IMAGE_DROPIN}"
+    chown "${CF_USER}:${CF_USER}" "${IMAGE_DROPIN}"
+    chmod 0600 "${IMAGE_DROPIN}"
+  else
+    info "Updating Image= in ${CONTAINER_FILE}"
+    sed -i -E "s#^Image=.*#Image=${new_image}#" "$CONTAINER_FILE"
+    grep -q '^Pull=' "$CONTAINER_FILE" || sed -i -E "/^Image=/a Pull=never" "$CONTAINER_FILE"
+  fi
 
   repair_pasta_network_line
   repair_exec_protocol_flag
@@ -1002,6 +1156,21 @@ create_quadlet_rootless() {
     warn "Could not determine the host's hostname; the container will report a random ID as its hostname."
   fi
 
+  # Podman >= 5.0: Image=/Pull=/Sysctl=/EnvironmentFile=/LimitNOFILE live in
+  # drop-ins under <unit>.container.d/. Older Podman (Ubuntu 24.04's 4.9.3)
+  # ignores Quadlet drop-ins, so the same keys go straight into the main
+  # .container file instead. The token env file keeps the same path in both
+  # layouts. Sysctl keeps its quotes: without them the value's space splits
+  # it into two --sysctl arguments (verified against Podman 4.9.3's Quadlet).
+  local container_extra="" service_extra=""
+  if ! podman_supports_dropins; then
+    container_extra="Image=docker.io/cloudflare/cloudflared:${tag}"$'\n'
+    container_extra+="Pull=never"$'\n'
+    container_extra+='Sysctl="net.ipv4.ping_group_range=65532 65532"'$'\n'
+    container_extra+="EnvironmentFile=${env_file}"$'\n'
+    service_extra="LimitNOFILE=250000"$'\n'
+  fi
+
   info "Creating Quadlet files for instance '${instance}' (unit: ${unit_base}.service) under user $u"
 
   install -d -m 0700 -o "$u" -g "$u" "$quadlet_dir"
@@ -1017,31 +1186,33 @@ After=network-online.target
 ContainerName=${container_name}
 ${host_line}Exec=tunnel --no-autoupdate --protocol quic run
 Network=pasta:-i,${container_iface},--outbound-if4,${container_iface}
-
+${container_extra}
 [Service]
 Restart=always
 TimeoutStartSec=900
-
+${service_extra}
 [Install]
 WantedBy=default.target
 EOF
   chown "$u:$u" "$container_file"
   chmod 0600 "$container_file"
 
-  cat >"$image_dropin" <<EOF
+  if podman_supports_dropins; then
+    cat >"$image_dropin" <<EOF
 [Container]
 Image=docker.io/cloudflare/cloudflared:${tag}
 Pull=never
 EOF
-  chown "$u:$u" "$image_dropin"
-  chmod 0600 "$image_dropin"
+    chown "$u:$u" "$image_dropin"
+    chmod 0600 "$image_dropin"
 
-  cat >"$icmp_dropin" <<EOF
+    cat >"$icmp_dropin" <<EOF
 [Container]
 Sysctl="net.ipv4.ping_group_range=65532 65532"
 EOF
-  chown "$u:$u" "$icmp_dropin"
-  chmod 0600 "$icmp_dropin"
+    chown "$u:$u" "$icmp_dropin"
+    chmod 0600 "$icmp_dropin"
+  fi
 
   # Pass the tunnel token via environment rather than as a CLI argument.
   # A --token CLI arg would be visible to any local user via `ps` or
@@ -1054,15 +1225,17 @@ EOF
   chown "$u:$u" "$env_file"
   chmod 0600 "$env_file"
 
-  cat >"$token_dropin" <<EOF
+  if podman_supports_dropins; then
+    cat >"$token_dropin" <<EOF
 [Container]
 EnvironmentFile=${env_file}
 
 [Service]
 LimitNOFILE=250000
 EOF
-  chown "$u:$u" "$token_dropin"
-  chmod 0600 "$token_dropin"
+    chown "$u:$u" "$token_dropin"
+    chmod 0600 "$token_dropin"
+  fi
 
   info "Reloading generator and starting service as user $u"
   user_systemctl "$u" daemon-reload
@@ -1146,6 +1319,7 @@ EOF
 main() {
   require_root
 
+  detect_os
   install_packages
 
   #-----------------------------------------------------------------------
